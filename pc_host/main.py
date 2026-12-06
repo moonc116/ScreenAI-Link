@@ -71,13 +71,17 @@ def parse_sdp_sps_pps(sdp_path: str):
     return None, None
 
 def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
-    # 核心优化 2：专为 3A 游戏优化，增大流控水库，关闭自作聪明的 AQ 算法，永不因特效而顿挫
+    def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
+    # 改用 gdigrab 抓取 1080p 桌面，彻底避开与 DX12/UE5 游戏抢显卡通道
     cmd = [
-        "ffmpeg", "-hide_banner", "-stats",
+        "ffmpeg", "-hide_banner", "-stats", "-loglevel", "warning",
         "-fflags", "nobuffer",
         "-flags", "low_delay",
-        "-init_hw_device", "d3d11va",
-        "-f", "lavfi", "-i", "ddagrab=framerate=60:draw_mouse=1",
+        "-f", "gdigrab",
+        "-framerate", "60",
+        "-draw_mouse", "1",
+        "-i", "desktop",
+        "-pix_fmt", "yuv420p",
         "-c:v", "h264_nvenc",
         "-preset", "p1",
         "-tune", "ull",
@@ -85,11 +89,11 @@ def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
         "-rc", "cbr",
         "-b:v", "8M",
         "-maxrate", "10M",
-        "-bufsize", "4M",              # 从狭窄的 500k 扩容到 4M，彻底接纳 3A 游戏复杂场景
-        "-spatial-aq", "0",            # 关闭空间自适应，杜绝草地特效突发暴涨
-        "-temporal-aq", "0",           # 关闭时间自适应，杜绝动态卡死
+        "-bufsize", "4M",
+        "-spatial-aq", "0",
+        "-temporal-aq", "0",
         "-bf", "0",
-        "-g", "30",                    # 每 0.5 秒一个关键帧，极速防丢包
+        "-g", "30",
         "-forced-idr", "1",
         "-flags", "+global_header",
         "-bsf:v", "dump_extra",
@@ -97,7 +101,6 @@ def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
         "-f", "rtp", "-sdp_file", sdp_path,
         f"rtp://{target_ip}:{rtp_port}?pkt_size=1316"
     ]
-    # 给 FFmpeg 进程也拉满 Windows 优先权
     return subprocess.Popen(cmd, creationflags=subprocess.HIGH_PRIORITY_CLASS)
 
 async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, plugins: list[PCActionPlugin]):

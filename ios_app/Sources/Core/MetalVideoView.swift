@@ -11,6 +11,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     
     private let lock = NSLock()
     private var currentBuffer: CVPixelBuffer?
+    private var hasNewFrame: Bool = false
     
     override init() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -29,7 +30,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         view.delegate = self
         view.framebufferOnly = true
         view.colorPixelFormat = .bgra8Unorm
-        // 关键改造：开启独立硬件 60Hz 刷新机制，彻底脱离主线程！
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         view.preferredFramesPerSecond = 60
@@ -37,10 +37,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         self.mtkView = view
     }
     
-    /// 解码器只负责存图，不碰任何主线程 UI，0 微秒耗时！
     func updateFrame(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
         currentBuffer = pixelBuffer
+        hasNewFrame = true
         lock.unlock()
     }
     
@@ -72,13 +72,16 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     
-    /// 由系统硬件渲染引擎自动调用，绝不阻塞 UI
     func draw(in view: MTKView) {
         lock.lock()
-        let pb = currentBuffer
+        guard hasNewFrame, let pixelBuffer = currentBuffer else {
+            lock.unlock()
+            return
+        }
+        hasNewFrame = false
         lock.unlock()
-        guard let pixelBuffer = pb,
-              let cache = textureCache,
+        
+        guard let cache = textureCache,
               let pipeline = pipelineState,
               let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
@@ -92,6 +95,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex
         ) == kCVReturnSuccess, let metalTex = cvTex, let tex = CVMetalTextureGetTexture(metalTex) else {
             encoder.endEncoding()
+            CVMetalTextureCacheFlush(cache, 0)
             return
         }
         
@@ -110,6 +114,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         cmdBuf.addCompletedHandler { _ in _ = metalTex }
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        CVMetalTextureCacheFlush(cache, 0) // 关键修复：每帧及时回收显存池，绝不卡死！
     }
 }
 

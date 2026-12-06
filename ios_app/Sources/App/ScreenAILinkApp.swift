@@ -24,7 +24,9 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     private var cancellables = Set<AnyCancellable>()
     
     private var lastRenderTime: CFAbsoluteTime = 0
-    private let minRenderInterval: CFAbsoluteTime = 0.05
+    private let minRenderInterval: CFAbsoluteTime = 0.05 // 画框最多每秒 20 次
+    private var lastSendTime: CFAbsoluteTime = 0
+    private let minSendInterval: CFAbsoluteTime = 0.20   // 关键修复：回传给电脑最多每秒 5 次，绝不堵死数据线！
     
     init() {
         hub.register(plugin: yoloPlugin)
@@ -32,7 +34,10 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         
         hub.onSendResultToPC = { [weak self] payload in
             guard let self = self, self.aiEnabled else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - self.lastSendTime >= self.minSendInterval else { return }
             if let dets = payload.detections, !dets.isEmpty {
+                self.lastSendTime = now
                 self.network.sendVisionResult(payload)
             }
         }
@@ -60,7 +65,6 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
             .store(in: &cancellables)
     }
     
-    /// 真正的硬开关函数：不仅改变量，还要去把底层的 hub 和插件全拔掉！
     func setAIState(_ enabled: Bool) {
         self.aiEnabled = enabled
         self.hub.isAIEnabled = enabled
@@ -225,7 +229,6 @@ struct ContentView: View {
                             }
                         }
                         
-                        // 关键真总闸绑定：保证点一下 100% 执行 setAIState
                         Toggle("YOLO", isOn: Binding(
                             get: { session.aiEnabled },
                             set: { session.setAIState($0) }
