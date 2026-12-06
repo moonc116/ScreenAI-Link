@@ -1,8 +1,14 @@
 import SwiftUI
 import Combine
 
+enum LinkMode: String, CaseIterable {
+    case wifi = "Wi-Fi"
+    case usb = "USB直连"
+}
+
 final class StreamSessionModel: ObservableObject {
-    @Published var pcIP: String = UserDefaults.standard.string(forKey: "last_pc_ip") ?? "192.168.1.100"
+    @Published var mode: LinkMode = .usb
+    @Published var pcIP: String = UserDefaults.standard.string(forKey: "last_pc_ip") ?? "192.168.137.1"
     @Published var isConnected: Bool = false
     @Published var statusText: String = "未连接"
     @Published var fps: Int = 0
@@ -40,7 +46,8 @@ final class StreamSessionModel: ObservableObject {
                 self.lastFpsTime = now
                 DispatchQueue.main.async {
                     self.fps = currentFps
-                    self.statusText = "传输中 · \(currentFps) FPS"
+                    let tag = self.mode == .usb ? "USB" : "Wi-Fi"
+                    self.statusText = "\(tag) · \(currentFps) FPS"
                 }
             }
         }
@@ -52,9 +59,13 @@ final class StreamSessionModel: ObservableObject {
             isConnected = false
             fps = 0
         } else {
-            UserDefaults.standard.set(pcIP, forKey: "last_pc_ip")
             isConnected = true
-            network.connect(pcIP: pcIP.trimmingCharacters(in: .whitespaces))
+            if mode == .usb {
+                network.startUSBListening()
+            } else {
+                UserDefaults.standard.set(pcIP, forKey: "last_pc_ip")
+                network.connectWiFi(pcIP: pcIP.trimmingCharacters(in: .whitespaces))
+            }
         }
     }
 }
@@ -70,43 +81,62 @@ struct ScreenAILinkApp: App {
 
 struct ContentView: View {
     @StateObject private var session = StreamSessionModel()
+    @State private var hideControls = false
     
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             MetalVideoView(renderer: session.renderer)
                 .ignoresSafeArea()
-            
-            // 顶部极简控制条（连上后自动变半透明小条，不遮挡画面）
-            VStack {
-                HStack(spacing: 10) {
-                    TextField("电脑IP", text: $session.pcIP)
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.decimalPad)
-                        .frame(maxWidth: 160)
-                        .disabled(session.isConnected)
-                    
-                    Button(action: session.toggleConnection) {
-                        Text(session.isConnected ? "断开" : "连接电脑")
-                            .bold()
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(session.isConnected ? Color.red : Color.blue)
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
+                .onTapGesture {
+                    if session.isConnected {
+                        withAnimation { hideControls.toggle() }
                     }
-                    
-                    Spacer()
-                    Text(session.statusText)
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.6))
-                        .cornerRadius(6)
                 }
-                .padding()
-                Spacer()
+            
+            if !hideControls {
+                VStack {
+                    HStack(spacing: 8) {
+                        Picker("模式", selection: $session.mode) {
+                            ForEach(LinkMode.allCases, id: \.self) { m in
+                                Text(m.rawValue).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 135)
+                        .disabled(session.isConnected)
+                        
+                        if session.mode == .wifi {
+                            TextField("电脑IP", text: $session.pcIP)
+                                .textFieldStyle(.roundedBorder)
+                                .keyboardType(.decimalPad)
+                                .frame(maxWidth: 135)
+                                .disabled(session.isConnected)
+                        }
+                        
+                        Button(action: session.toggleConnection) {
+                            Text(session.isConnected ? "断开" : (session.mode == .usb ? "开启USB" : "连接"))
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(session.isConnected ? Color.red : Color.blue)
+                                .foregroundColor(.white)
+                                .cornerRadius(8)
+                        }
+                        
+                        Spacer()
+                        Text(session.statusText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.65))
+                            .cornerRadius(6)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    Spacer()
+                }
             }
         }
     }
