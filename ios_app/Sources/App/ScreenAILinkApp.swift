@@ -12,14 +12,7 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     @Published var mode: LinkMode = .usb
     @Published var pcIP: String = UserDefaults.standard.string(forKey: "last_pc_ip") ?? "192.168.137.1"
     @Published var isConnected: Bool = false
-    @Published var aiEnabled: Bool = true {
-        didSet {
-            yoloPlugin.isEnabled = aiEnabled
-            if !aiEnabled {
-                latestDetections = []
-            }
-        }
-    }
+    @Published var aiEnabled: Bool = true
     @Published var latestDetections: [DetectionItem] = []
     @Published var videoAspect: CGFloat = 16.0 / 9.0
     
@@ -30,7 +23,6 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     private let decoder = HardwareDecoder()
     private var cancellables = Set<AnyCancellable>()
     
-    // 限频计时器：AI 结果回传和画框最多每秒 20 次，绝不轰炸系统
     private var lastRenderTime: CFAbsoluteTime = 0
     private let minRenderInterval: CFAbsoluteTime = 0.05
     
@@ -58,7 +50,6 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
             if abs(self.videoAspect - aspect) > 0.02 {
                 DispatchQueue.main.async { self.videoAspect = aspect }
             }
-            // 纯显卡硬件消费，零主线程等待
             self.hub.onDecodedFrame(pixelBuffer: pb, frameIndex: idx) { buffer in
                 self.renderer.updateFrame(buffer)
             }
@@ -69,6 +60,16 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
             .store(in: &cancellables)
     }
     
+    /// 真正的硬开关函数：不仅改变量，还要去把底层的 hub 和插件全拔掉！
+    func setAIState(_ enabled: Bool) {
+        self.aiEnabled = enabled
+        self.hub.isAIEnabled = enabled
+        self.yoloPlugin.isEnabled = enabled
+        if !enabled {
+            self.latestDetections = []
+        }
+    }
+    
     func render(payload: VisionPayload) {
         guard self.aiEnabled else {
             if !self.latestDetections.isEmpty { self.latestDetections = [] }
@@ -77,7 +78,6 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastRenderTime >= minRenderInterval else { return }
         lastRenderTime = now
-        
         self.latestDetections = payload.detections ?? []
     }
     
@@ -225,10 +225,14 @@ struct ContentView: View {
                             }
                         }
                         
-                        Toggle("YOLO", isOn: $session.aiEnabled)
-                            .toggleStyle(.button)
-                            .tint(.green)
-                            .font(.subheadline.bold())
+                        // 关键真总闸绑定：保证点一下 100% 执行 setAIState
+                        Toggle("YOLO", isOn: Binding(
+                            get: { session.aiEnabled },
+                            set: { session.setAIState($0) }
+                        ))
+                        .toggleStyle(.button)
+                        .tint(.green)
+                        .font(.subheadline.bold())
                         
                         Spacer()
                     }

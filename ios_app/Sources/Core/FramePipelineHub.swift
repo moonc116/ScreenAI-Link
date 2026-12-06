@@ -10,18 +10,28 @@ final class FramePipelineHub {
     private var latestSlot: (buffer: CVPixelBuffer, index: UInt64)?
     private var isInferring = false
     
+    // 关键物理断路器：默认开启，关掉时连任务都不准派发！
+    var isAIEnabled: Bool = true {
+        didSet {
+            if !isAIEnabled {
+                lock.lock()
+                latestSlot = nil // 瞬间抽干排队池
+                lock.unlock()
+            }
+        }
+    }
+    
     var onSendResultToPC: ((VisionPayload) -> Void)?
     
     func register(plugin: FrameAnalyzerPlugin) { plugins.append(plugin) }
     func register(renderer: OverlayRenderer) { renderers.append(renderer) }
     
     func onDecodedFrame(pixelBuffer: CVPixelBuffer, frameIndex: UInt64, displayNow: (CVPixelBuffer) -> Void) {
-        // 轨 1：零阻塞立刻交给 Metal 上屏
+        // 轨 1：零阻塞直接送去显卡显示
         displayNow(pixelBuffer)
         
-        // 轨 2：如果没有激活的 AI 插件，直接跳过不占用算力
-        let hasActivePlugin = plugins.contains { $0.isEnabled }
-        guard hasActivePlugin else { return }
+        // 关键死穴修复：如果开关已关，在此处立刻掉头返回！绝不占用任何 AI 算力！
+        guard isAIEnabled else { return }
         
         lock.lock()
         latestSlot = (pixelBuffer, frameIndex)
@@ -37,8 +47,9 @@ final class FramePipelineHub {
     private func runLoop() {
         while true {
             lock.lock()
-            guard let item = latestSlot else {
+            guard isAIEnabled, let item = latestSlot else {
                 isInferring = false
+                latestSlot = nil
                 lock.unlock()
                 return
             }
@@ -46,7 +57,9 @@ final class FramePipelineHub {
             lock.unlock()
             
             for plugin in plugins where plugin.isEnabled {
+                guard isAIEnabled else { break }
                 if let payload = plugin.process(pixelBuffer: item.buffer, frameIndex: item.index) {
+                    guard isAIEnabled else { break }
                     onSendResultToPC?(payload)
                     DispatchQueue.main.async {
                         self.renderers.forEach { $0.render(payload: payload) }
