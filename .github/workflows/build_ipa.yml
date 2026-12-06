@@ -19,7 +19,7 @@ jobs:
       - name: Install Tools and Ultralytics
         run: |
           brew install xcodegen
-          pip3 install ultralytics coremltools
+          pip3 install "numpy<=2.3.5" ultralytics coremltools
 
       - name: Export and Compile YOLO CoreML Model
         run: |
@@ -50,7 +50,7 @@ jobs:
             -archivePath build/App.xcarchive \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_IDENTITY=""
+            CODE_SIGN_IDENTITY=""
 
           mkdir -p build/Payload
           cp -r build/App.xcarchive/Products/Applications/*.app build/Payload/
