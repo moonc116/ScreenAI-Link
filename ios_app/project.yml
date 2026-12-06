@@ -1,0 +1,27 @@
+name: ScreenAILink
+options:
+  bundleIdPrefix: com.screenai
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  ScreenAILink:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: ScreenAI
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: "用于接收电脑端极低延迟屏幕画面与回传AI结果"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.screenai.link
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"

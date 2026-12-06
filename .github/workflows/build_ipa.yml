@@ -1,0 +1,39 @@
+name: Build iOS IPA
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project and Build Unsigned IPA
+        working-directory: ios_app
+        run: |
+          xcodegen generate
+          xcodebuild archive \
+            -project ScreenAILink.xcodeproj \
+            -scheme ScreenAILink \
+            -destination "generic/platform=iOS" \
+            -configuration Release \
+            -archivePath build/App.xcarchive \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          mkdir -p build/Payload
+          cp -r build/App.xcarchive/Products/Applications/*.app build/Payload/
+          cd build && zip -r ../ScreenAILink-unsigned.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenAILink-IPA
+          path: ios_app/ScreenAILink-unsigned.ipa
