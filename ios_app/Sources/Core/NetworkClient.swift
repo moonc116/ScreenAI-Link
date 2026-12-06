@@ -6,9 +6,11 @@ final class NetworkClient {
     private var tcpConn: NWConnection?
     private var udpFD: Int32 = -1
     private var isRunning = false
-    private let recvQueue = DispatchQueue(label: "com.screenai.netrecv", qos: .userInteractive)
     
-    // RTP 解包状态
+    // 修复：TCP 控制通道和 UDP 视频接收各自独立一条队列，互不堵塞！
+    private let tcpQueue = DispatchQueue(label: "com.screenai.tcprecv", qos: .userInitiated)
+    private let udpQueue = DispatchQueue(label: "com.screenai.udprecv", qos: .userInteractive)
+    
     private var currentFrameNALs: [Data] = []
     private var fuBuffer = Data()
     private var inFU = false
@@ -20,31 +22,47 @@ final class NetworkClient {
     func connect(pcIP: String, controlPort: UInt16 = 9001, rtpPort: UInt16 = 9000) {
         disconnect()
         isRunning = true
+        onStatusChanged?("正在连接 \(pcIP)...")
         startUDPReceiver(port: rtpPort)
         
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(pcIP), port: NWEndpoint.Port(rawValue: controlPort)!)
+        guard let port = NWEndpoint.Port(rawValue: controlPort) else {
+            onStatusChanged?("端口无效")
+            return
+        }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(pcIP), port: port)
         let conn = NWConnection(to: endpoint, using: .tcp)
         tcpConn = conn
         
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
+            case .preparing:
+                self?.onStatusChanged?("正在握手...")
+            case .waiting(let err):
+                self?.onStatusChanged?("等待中: \(err.localizedDescription)")
             case .ready:
                 self?.onStatusChanged?("已连接，等待画面...")
                 self?.sendControlJSON(["cmd": "START", "rtp_port": Int(rtpPort)])
                 self?.receiveTCPLine(conn)
             case .failed(let err):
-                self?.onStatusChanged?("连接失败: \(err.localizedDescription)")
-            default: break
+                self?.onStatusChanged?("失败: \(err.localizedDescription)")
+            case .cancelled:
+                self?.onStatusChanged?("已断开")
+            default:
+                break
             }
         }
-        conn.start(queue: recvQueue)
+        conn.start(queue: tcpQueue)
     }
     
     func disconnect() {
         isRunning = false
         tcpConn?.cancel()
         tcpConn = nil
-        if udpFD >= 0 { Darwin.close(udpFD); udpFD = -1 }
+        if udpFD >= 0 {
+            Darwin.shutdown(udpFD, SHUT_RDWR)
+            Darwin.close(udpFD)
+            udpFD = -1
+        }
         onStatusChanged?("未连接")
     }
     
@@ -57,7 +75,7 @@ final class NetworkClient {
     private func sendControlJSON(_ dict: [String: Any]) {
         guard let conn = tcpConn,
               var data = try? JSONSerialization.data(withJSONObject: dict) else { return }
-        data.append(0x0A) // '\n'
+        data.append(0x0A)
         conn.send(content: data, completion: .contentProcessed { _ in })
     }
     
@@ -87,6 +105,8 @@ final class NetworkClient {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         var rcvBuf: Int32 = 2 * 1024 * 1024
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 0, tv_usec: 500_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -102,20 +122,23 @@ final class NetworkClient {
         guard bindRes == 0 else { Darwin.close(fd); return }
         udpFD = fd
         
-        recvQueue.async { [weak self] in
+        udpQueue.async { [weak self] in
             var buf = [UInt8](repeating: 0, count: 4096)
             while let self = self, self.isRunning, self.udpFD >= 0 {
                 let n = Darwin.recv(self.udpFD, &buf, buf.count, 0)
                 if n > 12 {
                     self.parseRTPPacket(Data(bytes: buf, count: n))
                 } else if n < 0 {
+                    let err = errno
+                    if err == EAGAIN || err == EWOULDBLOCK || err == EINTR {
+                        continue
+                    }
                     break
                 }
             }
         }
     }
     
-    // 解析 RFC 6184 H.264 RTP 包
     private func parseRTPPacket(_ data: Data) {
         guard data.count > 12, (data[0] >> 6) == 2 else { return }
         let hasPadding = (data[0] & 0x20) != 0
@@ -139,7 +162,7 @@ final class NetworkClient {
         
         if nalType >= 1 && nalType <= 23 {
             currentFrameNALs.append(Data(payload))
-        } else if nalType == 24 { // STAP-A
+        } else if nalType == 24 {
             var idx = payload.startIndex + 1
             while idx + 2 <= payload.endIndex {
                 let size = Int(payload[idx]) << 8 | Int(payload[idx + 1])
@@ -148,7 +171,7 @@ final class NetworkClient {
                 currentFrameNALs.append(Data(payload[idx..<(idx + size)]))
                 idx += size
             }
-        } else if nalType == 28, payload.count >= 2 { // FU-A
+        } else if nalType == 28, payload.count >= 2 {
             let p1 = payload[payload.startIndex + 1]
             let isStart = (p1 & 0x80) != 0
             let isEnd = (p1 & 0x40) != 0
