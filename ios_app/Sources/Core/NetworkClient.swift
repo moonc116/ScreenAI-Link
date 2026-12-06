@@ -3,11 +3,9 @@ import Network
 import Darwin
 
 final class NetworkClient {
-    // Wi-Fi 模式通道
     private var tcpConn: NWConnection?
     private var udpFD: Int32 = -1
     
-    // USB 模式通道
     private var usbListener: NWListener?
     private var usbConn: NWConnection?
     private var usbRecvBuffer = Data()
@@ -22,13 +20,10 @@ final class NetworkClient {
     
     var onConfigReceived: ((Data, Data) -> Void)?
     var onFrameNALsReceived: (([Data]) -> Void)?
-    var onStatusChanged: ((String) -> Void)?
     
-    // MARK: - 模式 1：Wi-Fi 连接
     func connectWiFi(pcIP: String, controlPort: UInt16 = 9001, rtpPort: UInt16 = 9000) {
         disconnect()
         isRunning = true
-        onStatusChanged?("Wi-Fi 连接中...")
         startUDPReceiver(port: rtpPort)
         
         guard let port = NWEndpoint.Port(rawValue: controlPort) else { return }
@@ -36,26 +31,14 @@ final class NetworkClient {
         tcpConn = conn
         
         conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .preparing:
-                self?.onStatusChanged?("正在握手...")
-            case .waiting(let err):
-                self?.onStatusChanged?("等待网络: \(err.localizedDescription)")
-            case .ready:
-                self?.onStatusChanged?("Wi-Fi 已连，等待画面...")
+            if case .ready = state {
                 self?.sendWiFiJSON(["cmd": "START", "rtp_port": Int(rtpPort)])
                 self?.receiveTCPLine(conn)
-            case .failed(let err):
-                self?.onStatusChanged?("失败: \(err.localizedDescription)")
-            case .cancelled:
-                self?.onStatusChanged?("已断开")
-            default: break
             }
         }
         conn.start(queue: tcpQueue)
     }
     
-    // MARK: - 模式 2：USB 数据线直连（本机监听，等电脑 main.py 连进来）
     func startUSBListening(port: UInt16 = 9002) {
         disconnect()
         isRunning = true
@@ -65,37 +48,18 @@ final class NetworkClient {
         let params = NWParameters(tls: nil, tcp: tcpOpts)
         
         guard let nwPort = NWEndpoint.Port(rawValue: port),
-              let listener = try? NWListener(using: params, on: nwPort) else {
-            onStatusChanged?("USB 监听启动失败")
-            return
-        }
+              let listener = try? NWListener(using: params, on: nwPort) else { return }
         usbListener = listener
         
-        listener.stateUpdateHandler = { [weak self] state in
-            if case .ready = state {
-                self?.onStatusChanged?("USB 就绪，插线并运行电脑端即可")
-            }
-        }
-        
         listener.newConnectionHandler = { [weak self] newConn in
-            guard let self = self, self.isRunning else {
-                newConn.cancel()
-                return
-            }
+            guard let self = self, self.isRunning else { newConn.cancel(); return }
             self.usbConn?.cancel()
             self.usbConn = newConn
-            self.usbRecvBuffer.removeAll(keepingCapacity: true)
-            self.currentFrameNALs.removeAll(keepingCapacity: true)
-            self.inFU = false
+            self.resetBuffers()
             
             newConn.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    self?.onStatusChanged?("USB 已直连！等待画面...")
+                if case .ready = state {
                     self?.receiveUSBStream(newConn)
-                case .failed, .cancelled:
-                    self?.onStatusChanged?("USB 已断开，等待重连...")
-                default: break
                 }
             }
             newConn.start(queue: self.tcpQueue)
@@ -103,23 +67,27 @@ final class NetworkClient {
         listener.start(queue: tcpQueue)
     }
     
+    /// 清除积压的数据包缓冲区
+    func resetBuffers() {
+        usbRecvBuffer.removeAll(keepingCapacity: false)
+        currentFrameNALs.removeAll(keepingCapacity: false)
+        fuBuffer.removeAll(keepingCapacity: false)
+        inFU = false
+    }
+    
     func disconnect() {
         isRunning = false
         tcpConn?.cancel(); tcpConn = nil
         usbConn?.cancel(); usbConn = nil
         usbListener?.cancel(); usbListener = nil
-        usbRecvBuffer.removeAll(keepingCapacity: false)
-        currentFrameNALs.removeAll(keepingCapacity: false)
-        inFU = false
+        resetBuffers()
         if udpFD >= 0 {
             Darwin.shutdown(udpFD, SHUT_RDWR)
             Darwin.close(udpFD)
             udpFD = -1
         }
-        onStatusChanged?("未连接")
     }
     
-    // MARK: - 回传 AI 结果（自动兼容 Wi-Fi 与 USB）
     func sendVisionResult(_ payload: VisionPayload) {
         guard let data = try? JSONEncoder().encode(payload),
               let jsonObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -136,7 +104,6 @@ final class NetworkClient {
         }
     }
     
-    // MARK: - USB 帧协议解析: [1B type][4B big-endian len][payload]
     private func receiveUSBStream(_ conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, _ in
             guard let self = self, self.isRunning, self.usbConn === conn else { return }
@@ -173,7 +140,6 @@ final class NetworkClient {
         }
     }
     
-    // MARK: - Wi-Fi TCP & UDP 收包
     private func sendWiFiJSON(_ dict: [String: Any]) {
         guard let conn = tcpConn,
               var data = try? JSONSerialization.data(withJSONObject: dict) else { return }

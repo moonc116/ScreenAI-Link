@@ -13,7 +13,18 @@ final class HardwareDecoder {
     var onFrameDecoded: ((CVPixelBuffer, UInt64) -> Void)?
     
     deinit {
-        if let s = session { VTDecompressionSessionInvalidate(s) }
+        reset()
+    }
+    
+    /// 切后台唤醒或手动刷新时调用：彻底复活解码器
+    func reset() {
+        if let s = session {
+            VTDecompressionSessionInvalidate(s)
+            session = nil
+        }
+        formatDesc = nil
+        frameCounter = 0
+        // 保留原有的 SPS/PPS，等待下一帧 I 帧到达即可秒级重建
     }
     
     func updateParameterSets(sps newSPS: Data, pps newPPS: Data) {
@@ -36,14 +47,13 @@ final class HardwareDecoder {
         }
         
         if let s = newSPS ?? sps, let p = newPPS ?? pps {
-            if newSPS != nil || newPPS != nil {
+            if newSPS != nil || newPPS != nil || session == nil {
                 updateParameterSets(sps: s, pps: p)
             }
         }
         
         guard let session = session, let formatDesc = formatDesc, !sliceNALs.isEmpty else { return }
         
-        // 拼接为 AVCC 格式 (4字节大端长度 + NAL内容)
         var avccData = Data()
         for nal in sliceNALs {
             var len = UInt32(nal.count).bigEndian

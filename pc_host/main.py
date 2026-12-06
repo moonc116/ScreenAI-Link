@@ -1,8 +1,10 @@
 import asyncio
+import ctypes
 import importlib.util
 import json
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -10,6 +12,14 @@ import sys
 import tempfile
 import threading
 import time
+
+# 核心优化 1：开局直接把 Python 进程提为 Windows 高优先级，防止 3A 游戏抢占
+try:
+    # 0x00000080 为 HIGH_PRIORITY_CLASS
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000080)
+    print("[系统调度] 已成功将后台服务提升至高优先级！")
+except Exception:
+    pass
 
 sys.path.insert(0, os.path.dirname(__file__))
 from core.plugin_base import PCActionPlugin
@@ -31,6 +41,8 @@ def get_lan_ip() -> str:
 def load_plugins() -> list[PCActionPlugin]:
     plugins = []
     plugin_dir = os.path.join(os.path.dirname(__file__), "plugins")
+    if not os.path.exists(plugin_dir):
+        return plugins
     for fname in os.listdir(plugin_dir):
         if fname.endswith(".py") and not fname.startswith("_"):
             path = os.path.join(plugin_dir, fname)
@@ -47,32 +59,46 @@ def load_plugins() -> list[PCActionPlugin]:
 def parse_sdp_sps_pps(sdp_path: str):
     if not os.path.exists(sdp_path):
         return None, None
-    text = open(sdp_path, "r", encoding="utf-8", errors="ignore").read()
-    m = re.search(r"sprop-parameter-sets=([^;\r\n]+)", text)
-    if not m:
-        return None, None
-    parts = m.group(1).split(",")
-    if len(parts) >= 2:
-        return parts[0].strip(), parts[1].strip()
+    try:
+        text = open(sdp_path, "r", encoding="utf-8", errors="ignore").read()
+        m = re.search(r"sprop-parameter-sets=([^;\r\n]+)", text)
+        if m:
+            parts = m.group(1).split(",")
+            if len(parts) >= 2:
+                return parts[0].strip(), parts[1].strip()
+    except Exception:
+        pass
     return None, None
 
 def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
+    # 核心优化 2：专为 3A 游戏优化，增大流控水库，关闭自作聪明的 AQ 算法，永不因特效而顿挫
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-fflags", "nobuffer",
+        "-flags", "low_delay",
         "-init_hw_device", "d3d11va",
         "-f", "lavfi", "-i", "ddagrab=framerate=60:draw_mouse=1",
         "-c:v", "h264_nvenc",
-        "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
-        "-bf", "0", "-g", "60", "-forced-idr", "1",
-        "-b:v", "12M", "-maxrate", "15M", "-bufsize", "2M",
+        "-preset", "p1",
+        "-tune", "ull",
+        "-zerolatency", "1",
+        "-rc", "cbr",
+        "-b:v", "8M",
+        "-maxrate", "10M",
+        "-bufsize", "4M",              # 从狭窄的 500k 扩容到 4M，彻底接纳 3A 游戏复杂场景
+        "-spatial-aq", "0",            # 关闭空间自适应，杜绝草地特效突发暴涨
+        "-temporal-aq", "0",           # 关闭时间自适应，杜绝动态卡死
+        "-bf", "0",
+        "-g", "30",                    # 每 0.5 秒一个关键帧，极速防丢包
+        "-forced-idr", "1",
         "-flags", "+global_header",
         "-bsf:v", "dump_extra",
         "-flush_packets", "1",
         "-f", "rtp", "-sdp_file", sdp_path,
         f"rtp://{target_ip}:{rtp_port}?pkt_size=1316"
     ]
-    return subprocess.Popen(cmd)
+    # 给 FFmpeg 进程也拉满 Windows 优先权
+    return subprocess.Popen(cmd, creationflags=subprocess.HIGH_PRIORITY_CLASS)
 
 async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, plugins: list[PCActionPlugin]):
     peer = writer.get_extra_info("peername")
@@ -81,7 +107,8 @@ async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.Stream
     ffmpeg_proc = None
     sdp_path = os.path.join(tempfile.gettempdir(), "screenai_wifi.sdp")
     if os.path.exists(sdp_path):
-        os.remove(sdp_path)
+        try: os.remove(sdp_path)
+        except Exception: pass
 
     try:
         while True:
@@ -125,13 +152,18 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
 
         print("\n[USB 数据线已直连！] 开始有线极速推流...")
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
+        except Exception:
+            pass
         udp_sock.bind(("127.0.0.1", 0))
-        udp_sock.settimeout(0.5)
+        udp_sock.setblocking(False)
         local_rtp_port = udp_sock.getsockname()[1]
 
         sdp_path = os.path.join(tempfile.gettempdir(), "screenai_usb.sdp")
         if os.path.exists(sdp_path):
-            os.remove(sdp_path)
+            try: os.remove(sdp_path)
+            except Exception: pass
 
         ffmpeg_proc = start_ffmpeg_rtp("127.0.0.1", local_rtp_port, sdp_path)
         stop_event = threading.Event()
@@ -142,7 +174,6 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
             with send_lock:
                 usb_sock.sendall(pkt)
 
-        # 异步读取手机发回来的 AI 结果
         def usb_reader():
             try:
                 while not stop_event.is_set():
@@ -174,7 +205,6 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
         t_reader = threading.Thread(target=usb_reader, daemon=True)
         t_reader.start()
 
-        # 先等 SDP 拿到解码参数发给手机
         for _ in range(40):
             sps, pps = parse_sdp_sps_pps(sdp_path)
             if sps and pps:
@@ -186,15 +216,26 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
                 break
             time.sleep(0.05)
 
-        # 把本地环回 RTP 零延迟转发进 USB 线
+        # 核心优化 3：极速直通，不再让数据包在内存里多逗留半毫秒
         try:
             while not stop_event.is_set():
-                try:
-                    rtp_data, _ = udp_sock.recvfrom(4096)
-                    send_frame(2, rtp_data)
-                except socket.timeout:
+                readable, _, _ = select.select([udp_sock], [], [], 0.5)
+                if not readable:
                     if ffmpeg_proc.poll() is not None:
                         break
+                    continue
+                batch = bytearray()
+                for _ in range(128):
+                    try:
+                        rtp_data, _ = udp_sock.recvfrom(4096)
+                        batch.extend(b"\x02")
+                        batch.extend(struct.pack(">I", len(rtp_data)))
+                        batch.extend(rtp_data)
+                    except BlockingIOError:
+                        break
+                if batch:
+                    with send_lock:
+                        usb_sock.sendall(batch)
         except Exception:
             pass
         finally:
@@ -211,14 +252,23 @@ async def main():
     threading.Thread(target=usb_watcher_thread, args=(loop, plugins), daemon=True).start()
 
     lan_ip = get_lan_ip()
-    server = await asyncio.start_server(lambda r, w: handle_wifi_phone(r, w, plugins), "0.0.0.0", WIFI_CONTROL_PORT)
+    try:
+        server = await asyncio.start_server(lambda r, w: handle_wifi_phone(r, w, plugins), "0.0.0.0", WIFI_CONTROL_PORT)
+    except OSError as e:
+        print(f"\n[启动失败] 端口 {WIFI_CONTROL_PORT} 被占用了: {e}")
+        print("请在终端运行：taskkill /F /IM python.exe 清理后台，然后再试！")
+        return
+
     print("=" * 52)
-    print("  ScreenAI PC 服务已启动（Wi-Fi + USB 双模待命）！")
+    print("  ScreenAI PC 服务已启动（3A游戏专属抗卡顿版）！")
     print(f"  [Wi-Fi 模式] 手机填 IP: {lan_ip} (或热点 192.168.137.1)")
-    print("  [USB 模式]   插上数据线，手机点“开启 USB 直连”即可！")
+    print("  [USB 模式]   插上数据线，手机点“开启USB”即可！")
     print("=" * 52)
     async with server:
         await server.serve_forever()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n已退出。")
