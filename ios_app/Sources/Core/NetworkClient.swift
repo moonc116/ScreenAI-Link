@@ -1,0 +1,177 @@
+import Foundation
+import Network
+import Darwin
+
+final class NetworkClient {
+    private var tcpConn: NWConnection?
+    private var udpFD: Int32 = -1
+    private var isRunning = false
+    private let recvQueue = DispatchQueue(label: "com.screenai.netrecv", qos: .userInteractive)
+    
+    // RTP 解包状态
+    private var currentFrameNALs: [Data] = []
+    private var fuBuffer = Data()
+    private var inFU = false
+    
+    var onConfigReceived: ((Data, Data) -> Void)?
+    var onFrameNALsReceived: (([Data]) -> Void)?
+    var onStatusChanged: ((String) -> Void)?
+    
+    func connect(pcIP: String, controlPort: UInt16 = 9001, rtpPort: UInt16 = 9000) {
+        disconnect()
+        isRunning = true
+        startUDPReceiver(port: rtpPort)
+        
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(pcIP), port: NWEndpoint.Port(rawValue: controlPort)!)
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        tcpConn = conn
+        
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.onStatusChanged?("已连接，等待画面...")
+                self?.sendControlJSON(["cmd": "START", "rtp_port": Int(rtpPort)])
+                self?.receiveTCPLine(conn)
+            case .failed(let err):
+                self?.onStatusChanged?("连接失败: \(err.localizedDescription)")
+            default: break
+            }
+        }
+        conn.start(queue: recvQueue)
+    }
+    
+    func disconnect() {
+        isRunning = false
+        tcpConn?.cancel()
+        tcpConn = nil
+        if udpFD >= 0 { Darwin.close(udpFD); udpFD = -1 }
+        onStatusChanged?("未连接")
+    }
+    
+    func sendVisionResult(_ payload: VisionPayload) {
+        guard let data = try? JSONEncoder().encode(payload),
+              let jsonObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        sendControlJSON(["cmd": "VISION_RESULT", "payload": jsonObj])
+    }
+    
+    private func sendControlJSON(_ dict: [String: Any]) {
+        guard let conn = tcpConn,
+              var data = try? JSONSerialization.data(withJSONObject: dict) else { return }
+        data.append(0x0A) // '\n'
+        conn.send(content: data, completion: .contentProcessed { _ in })
+    }
+    
+    private func receiveTCPLine(_ conn: NWConnection, buffer: Data = Data()) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, _ in
+            guard let self = self, self.isRunning else { return }
+            var acc = buffer
+            if let d = data { acc.append(d) }
+            while let nlRange = acc.firstRange(of: Data([0x0A])) {
+                let lineData = acc.subdata(in: 0..<nlRange.lowerBound)
+                acc.removeSubrange(0..<nlRange.upperBound)
+                if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                   obj["cmd"] as? String == "CONFIG",
+                   let spsB64 = obj["sps"] as? String, let ppsB64 = obj["pps"] as? String,
+                   let sps = Data(base64Encoded: spsB64), let pps = Data(base64Encoded: ppsB64) {
+                    self.onConfigReceived?(sps, pps)
+                }
+            }
+            if !isComplete { self.receiveTCPLine(conn, buffer: acc) }
+        }
+    }
+    
+    private func startUDPReceiver(port: UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var rcvBuf: Int32 = 2 * 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { Darwin.close(fd); return }
+        udpFD = fd
+        
+        recvQueue.async { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while let self = self, self.isRunning, self.udpFD >= 0 {
+                let n = Darwin.recv(self.udpFD, &buf, buf.count, 0)
+                if n > 12 {
+                    self.parseRTPPacket(Data(bytes: buf, count: n))
+                } else if n < 0 {
+                    break
+                }
+            }
+        }
+    }
+    
+    // 解析 RFC 6184 H.264 RTP 包
+    private func parseRTPPacket(_ data: Data) {
+        guard data.count > 12, (data[0] >> 6) == 2 else { return }
+        let hasPadding = (data[0] & 0x20) != 0
+        let hasExt = (data[0] & 0x10) != 0
+        let cc = Int(data[0] & 0x0F)
+        let marker = (data[1] & 0x80) != 0
+        
+        var offset = 12 + cc * 4
+        if hasExt, offset + 4 <= data.count {
+            let extWords = Int(data[offset + 2]) << 8 | Int(data[offset + 3])
+            offset += 4 + extWords * 4
+        }
+        var end = data.count
+        if hasPadding, end > offset {
+            end -= Int(data[end - 1])
+        }
+        guard offset < end else { return }
+        let payload = data[offset..<end]
+        let p0 = payload[payload.startIndex]
+        let nalType = p0 & 0x1F
+        
+        if nalType >= 1 && nalType <= 23 {
+            currentFrameNALs.append(Data(payload))
+        } else if nalType == 24 { // STAP-A
+            var idx = payload.startIndex + 1
+            while idx + 2 <= payload.endIndex {
+                let size = Int(payload[idx]) << 8 | Int(payload[idx + 1])
+                idx += 2
+                guard idx + size <= payload.endIndex else { break }
+                currentFrameNALs.append(Data(payload[idx..<(idx + size)]))
+                idx += size
+            }
+        } else if nalType == 28, payload.count >= 2 { // FU-A
+            let p1 = payload[payload.startIndex + 1]
+            let isStart = (p1 & 0x80) != 0
+            let isEnd = (p1 & 0x40) != 0
+            let header = (p0 & 0xE0) | (p1 & 0x1F)
+            let frag = payload.dropFirst(2)
+            if isStart {
+                fuBuffer = Data([header])
+                fuBuffer.append(frag)
+                inFU = true
+            } else if inFU {
+                fuBuffer.append(frag)
+            }
+            if isEnd && inFU {
+                currentFrameNALs.append(fuBuffer)
+                fuBuffer.removeAll(keepingCapacity: true)
+                inFU = false
+            }
+        }
+        
+        if marker && !currentFrameNALs.isEmpty {
+            let frame = currentFrameNALs
+            currentFrameNALs.removeAll(keepingCapacity: true)
+            onFrameNALsReceived?(frame)
+        }
+    }
+}
