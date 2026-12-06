@@ -19,6 +19,7 @@ final class NetworkClient {
     private var inFU = false
     
     var onConfigReceived: ((Data, Data) -> Void)?
+    var onRateConfigReceived: ((Double, Double) -> Void)?
     var onFrameNALsReceived: (([Data]) -> Void)?
     
     func connectWiFi(pcIP: String, controlPort: UInt16 = 9001, rtpPort: UInt16 = 9000) {
@@ -67,7 +68,6 @@ final class NetworkClient {
         listener.start(queue: tcpQueue)
     }
     
-    /// 清除积压的数据包缓冲区
     func resetBuffers() {
         usbRecvBuffer.removeAll(keepingCapacity: false)
         currentFrameNALs.removeAll(keepingCapacity: false)
@@ -132,11 +132,15 @@ final class NetworkClient {
     }
     
     private func handleControlJSON(_ data: Data) {
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           obj["cmd"] as? String == "CONFIG",
-           let spsB64 = obj["sps"] as? String, let ppsB64 = obj["pps"] as? String,
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["cmd"] as? String == "CONFIG" else { return }
+        if let spsB64 = obj["sps"] as? String, let ppsB64 = obj["pps"] as? String,
            let sps = Data(base64Encoded: spsB64), let pps = Data(base64Encoded: ppsB64) {
             onConfigReceived?(sps, pps)
+        }
+        if let inferFps = (obj["infer_fps"] as? NSNumber)?.doubleValue,
+           let sendFps = (obj["send_fps"] as? NSNumber)?.doubleValue {
+            onRateConfigReceived?(inferFps, sendFps)
         }
     }
     

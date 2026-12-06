@@ -24,9 +24,9 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     private var cancellables = Set<AnyCancellable>()
     
     private var lastRenderTime: CFAbsoluteTime = 0
-    private let minRenderInterval: CFAbsoluteTime = 0.05 // 画框最多每秒 20 次
+    private var minRenderInterval: CFAbsoluteTime = 0.030 // 手机画框同步 30 FPS
     private var lastSendTime: CFAbsoluteTime = 0
-    private let minSendInterval: CFAbsoluteTime = 0.20   // 关键修复：回传给电脑最多每秒 5 次，绝不堵死数据线！
+    private var minSendInterval: CFAbsoluteTime = 0.028   // 默认回传电脑 30 次/秒（可由电脑远程修改）
     
     init() {
         hub.register(plugin: yoloPlugin)
@@ -35,7 +35,7 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         hub.onSendResultToPC = { [weak self] payload in
             guard let self = self, self.aiEnabled else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            guard now - self.lastSendTime >= self.minSendInterval else { return }
+            if self.minSendInterval > 0 && (now - self.lastSendTime) < self.minSendInterval { return }
             if let dets = payload.detections, !dets.isEmpty {
                 self.lastSendTime = now
                 self.network.sendVisionResult(payload)
@@ -43,6 +43,12 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         }
         network.onConfigReceived = { [weak self] sps, pps in
             self?.decoder.updateParameterSets(sps: sps, pps: pps)
+        }
+        network.onRateConfigReceived = { [weak self] inferFps, sendFps in
+            guard let self = self else { return }
+            self.yoloPlugin.setTargetFPS(inferFps)
+            self.minSendInterval = sendFps >= 58 ? 0.0 : (sendFps > 0 ? (1.0 / sendFps) * 0.9 : 0.0)
+            self.minRenderInterval = inferFps >= 58 ? 0.0 : (inferFps > 0 ? (1.0 / inferFps) * 0.9 : 0.033)
         }
         network.onFrameNALsReceived = { [weak self] nals in
             self?.decoder.decodeFrame(nals: nals)
@@ -80,7 +86,7 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastRenderTime >= minRenderInterval else { return }
+        if minRenderInterval > 0 && (now - lastRenderTime) < minRenderInterval { return }
         lastRenderTime = now
         self.latestDetections = payload.detections ?? []
     }
@@ -130,7 +136,15 @@ struct DetectionOverlayView: View {
             let originY = (viewH - drawH) / 2.0
             
             ZStack(alignment: .topLeading) {
-                ForEach(Array(detections.enumerated()), id: \.offset) { _, det in
+                // 屏幕中心原点小准心 (0, 0)
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .light))
+                    .foregroundColor(.white.opacity(0.6))
+                    .position(x: originX + drawW * 0.5, y: originY + drawH * 0.5)
+                
+                ForEach(Array(detections.enumerated()), id: \.offset) { idx, det in
+                    let isPrimary = (idx == 0) // 离屏幕中心最近的首选目标
+                    let boxColor: Color = isPrimary ? .yellow : .green
                     let rx = originX + CGFloat(det.rect[0]) * drawW
                     let ry = originY + CGFloat(det.rect[1]) * drawH
                     let rw = CGFloat(det.rect[2]) * drawW
@@ -138,16 +152,16 @@ struct DetectionOverlayView: View {
                     
                     ZStack(alignment: .topLeading) {
                         Rectangle()
-                            .stroke(Color.green, lineWidth: 2)
+                            .stroke(boxColor, lineWidth: isPrimary ? 2.5 : 1.5)
                             .frame(width: max(4, rw), height: max(4, rh))
                         
-                        Text("\(det.label) \(Int(det.confidence * 100))%")
-                            .font(.system(size: 11, weight: .bold))
+                        Text(isPrimary ? "★ (\(Int(det.px)), \(Int(det.py)))" : "\(det.label)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.black)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(Color.green)
-                            .offset(y: -16)
+                            .background(boxColor)
+                            .offset(y: -15)
                     }
                     .offset(x: rx, y: ry)
                 }
@@ -182,7 +196,7 @@ struct ContentView: View {
                     }
                 }
             
-            if !session.latestDetections.isEmpty {
+            if session.aiEnabled && session.isConnected {
                 DetectionOverlayView(detections: session.latestDetections, videoAspect: session.videoAspect)
                     .ignoresSafeArea()
             }

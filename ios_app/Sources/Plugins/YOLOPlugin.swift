@@ -6,7 +6,12 @@ import Vision
 final class YOLOPlugin: FrameAnalyzerPlugin {
     let pluginId = "yolo"
     var isEnabled: Bool = true
-    var confidenceThreshold: Float = 0.40
+    var confidenceThreshold: Float = 0.65
+    var maxDetections: Int = 5
+    
+    private let configLock = NSLock()
+    private var lastInferTime: CFAbsoluteTime = 0
+    private var minInferInterval: CFAbsoluteTime = 0.028 // 默认约 30 FPS
     
     private var vnModel: VNCoreMLModel?
     
@@ -14,25 +19,33 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
         loadModel()
     }
     
+    func setTargetFPS(_ fps: Double) {
+        configLock.lock()
+        // 58fps 及以上直接 0 限制，满帧 60FPS 跑
+        minInferInterval = fps >= 58 ? 0.0 : (fps > 0 ? (1.0 / fps) * 0.9 : 0.0)
+        configLock.unlock()
+    }
+    
     private func loadModel() {
-        guard let modelURL = Bundle.main.url(forResource: "Detector", withExtension: "mlmodelc") else {
-            print("[YOLOPlugin] 未找到 Detector.mlmodelc")
-            return
-        }
+        guard let modelURL = Bundle.main.url(forResource: "Detector", withExtension: "mlmodelc") else { return }
         let config = MLModelConfiguration()
-        config.computeUnits = .all // 自动调用 iPhone 神经网络引擎 (ANE) + GPU
+        config.computeUnits = .all
         do {
             let mlModel = try MLModel(contentsOf: modelURL, configuration: config)
             self.vnModel = try VNCoreMLModel(for: mlModel)
-            print("[YOLOPlugin] CoreML 模型加载成功")
-        } catch {
-            print("[YOLOPlugin] 模型加载失败: \(error)")
-        }
+        } catch {}
     }
     
     func process(pixelBuffer: CVPixelBuffer, frameIndex: UInt64) -> VisionPayload? {
         guard isEnabled, let vnModel = vnModel else { return nil }
-        let start = CFAbsoluteTimeGetCurrent()
+        
+        configLock.lock()
+        let interval = minInferInterval
+        configLock.unlock()
+        
+        let now = CFAbsoluteTimeGetCurrent()
+        if interval > 0 && (now - lastInferTime) < interval { return nil }
+        lastInferTime = now
         
         let request = VNCoreMLRequest(model: vnModel)
         request.imageCropAndScaleOption = .scaleFit
@@ -43,29 +56,47 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
             return nil
         }
         
-        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+        let imgW = Float(CVPixelBufferGetWidth(pixelBuffer))
+        let imgH = Float(CVPixelBufferGetHeight(pixelBuffer))
         let observations = (request.results as? [VNRecognizedObjectObservation]) ?? []
-        let items: [DetectionItem] = observations.compactMap { obs in
+        
+        // 1. 过滤置信度 + 2. 建立以屏幕中心为 (0,0) 的坐标系
+        let validItems = observations.compactMap { obs -> DetectionItem? in
             guard let topLabel = obs.labels.first, topLabel.confidence >= confidenceThreshold else { return nil }
             let b = obs.boundingBox
-            // Apple Vision 原点在左下角 -> 转为常规画面左上角坐标 [0~1]
             let x = Float(b.origin.x)
             let y = Float(1.0 - b.origin.y - b.size.height)
             let w = Float(b.size.width)
             let h = Float(b.size.height)
+            
+            // 目标框中心点 (0~1)
+            let cx = x + w * 0.5
+            let cy = y + h * 0.5
+            
+            // 相对屏幕中心偏移（右正左负，上正下负）
+            let dx = cx - 0.5
+            let dy = 0.5 - cy
+            let px = dx * imgW
+            let py = dy * imgH
+            let dist = sqrt(px * px + py * py)
+            
             return DetectionItem(
                 label: topLabel.identifier,
                 confidence: topLabel.confidence,
-                rect: [x, y, w, h]
+                rect: [x, y, w, h],
+                dx: dx, dy: dy, px: px, py: py, dist: dist
             )
         }
+        // 3. 关键：多个目标时按离屏幕中心的距离由近到远排序，detections[0] 永远是最近的那个！
+        .sorted { $0.dist < $1.dist }
+        .prefix(maxDetections)
         
         return VisionPayload(
             pluginId: pluginId,
             frameIndex: frameIndex,
             timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
-            detections: items,
-            customData: ["inferMs": "\(elapsedMs)"]
+            detections: Array(validItems),
+            customData: nil
         )
     }
 }

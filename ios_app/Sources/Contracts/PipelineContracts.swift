@@ -13,17 +13,20 @@ struct VisionPayload: Codable {
 struct DetectionItem: Codable {
     let label: String
     let confidence: Float
-    let rect: [Float] // [x, y, w, h] 归一化坐标 0~1
+    let rect: [Float] // [x, y, w, h] 左上角归一化坐标 0~1
+    let dx: Float     // 相对屏幕中心的水平比例 (-0.5 ~ +0.5，右正左负)
+    let dy: Float     // 相对屏幕中心的垂直比例 (-0.5 ~ +0.5，上正下负)
+    let px: Float     // 相对屏幕中心的水平像素差 (右正左负)
+    let py: Float     // 相对屏幕中心的垂直像素差 (上正下负)
+    let dist: Float   // 到屏幕中心的真实像素距离 (越小离中心越近)
 }
 
-/// 【空位一】所有 AI 视觉插件（第5步的 YOLO、未来的 OCR/姿态等）实现此协议
 protocol FrameAnalyzerPlugin: AnyObject {
     var pluginId: String { get }
     var isEnabled: Bool { get set }
     func process(pixelBuffer: CVPixelBuffer, frameIndex: UInt64) -> VisionPayload?
 }
 
-/// 【空位二】画面叠加层协议（未来画框、HUD、准星等实现此协议）
 protocol OverlayRenderer: AnyObject {
     func render(payload: VisionPayload)
 }

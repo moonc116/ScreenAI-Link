@@ -13,20 +13,32 @@ import tempfile
 import threading
 import time
 
-# 核心优化 1：开局直接把 Python 进程提为 Windows 高优先级，防止 3A 游戏抢占
+# ==========================================================
+# 抓屏模式开关：
+# True  = gdigrab（适合 1080p，完全不和 3A 游戏抢显卡通道）
+# False = ddagrab（显卡零拷贝抓屏，适合桌面或非 UE5 游戏）
+USE_GDIGRAB = True
+AI_INFER_FPS = 60   # 手机 YOLO 推理帧率（可改 30 或 60）
+AI_SEND_FPS =  60   # 手机回传给电脑的频率（可改 30 或 60）
+# ==========================================================
+
 try:
-    # 0x00000080 为 HIGH_PRIORITY_CLASS
     ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000080)
-    print("[系统调度] 已成功将后台服务提升至高优先级！")
 except Exception:
     pass
 
 sys.path.insert(0, os.path.dirname(__file__))
-from core.plugin_base import PCActionPlugin
-from core.usbmux import connect_iphone_port
+try:
+    from core.plugin_base import PCActionPlugin
+    from core.usbmux import connect_iphone_port
+except ImportError as e:
+    print(f"[严重错误] 找不到 core 模块文件: {e}")
+    print("请确认 core/plugin_base.py 和 core/usbmux.py 都在对应文件夹里！")
+    sys.exit(1)
 
 WIFI_CONTROL_PORT = 9001
 USB_PORT = 9002
+
 
 def get_lan_ip() -> str:
     try:
@@ -37,6 +49,7 @@ def get_lan_ip() -> str:
         return ip
     except Exception:
         return "127.0.0.1"
+
 
 def load_plugins() -> list[PCActionPlugin]:
     plugins = []
@@ -56,6 +69,7 @@ def load_plugins() -> list[PCActionPlugin]:
                     print(f"[插件已加载] {obj.name}")
     return plugins
 
+
 def parse_sdp_sps_pps(sdp_path: str):
     if not os.path.exists(sdp_path):
         return None, None
@@ -70,18 +84,28 @@ def parse_sdp_sps_pps(sdp_path: str):
         pass
     return None, None
 
+
 def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
-    def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
-    # 改用 gdigrab 抓取 1080p 桌面，彻底避开与 DX12/UE5 游戏抢显卡通道
+    if USE_GDIGRAB:
+        input_args = [
+            "-fflags", "nobuffer",
+            "-f", "gdigrab",
+            "-framerate", "60",
+            "-draw_mouse", "1",
+            "-i", "desktop",
+            "-pix_fmt", "yuv420p",
+        ]
+    else:
+        input_args = [
+            "-fflags", "nobuffer",
+            "-init_hw_device", "d3d11va",
+            "-f", "lavfi",
+            "-i", "ddagrab=framerate=60:draw_mouse=1",
+        ]
+
     cmd = [
         "ffmpeg", "-hide_banner", "-stats", "-loglevel", "warning",
-        "-fflags", "nobuffer",
-        "-flags", "low_delay",
-        "-f", "gdigrab",
-        "-framerate", "60",
-        "-draw_mouse", "1",
-        "-i", "desktop",
-        "-pix_fmt", "yuv420p",
+        *input_args,
         "-c:v", "h264_nvenc",
         "-preset", "p1",
         "-tune", "ull",
@@ -99,9 +123,10 @@ def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
         "-bsf:v", "dump_extra",
         "-flush_packets", "1",
         "-f", "rtp", "-sdp_file", sdp_path,
-        f"rtp://{target_ip}:{rtp_port}?pkt_size=1316"
+        f"rtp://{target_ip}:{rtp_port}?pkt_size=1316",
     ]
     return subprocess.Popen(cmd, creationflags=subprocess.HIGH_PRIORITY_CLASS)
+
 
 async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, plugins: list[PCActionPlugin]):
     peer = writer.get_extra_info("peername")
@@ -110,8 +135,10 @@ async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.Stream
     ffmpeg_proc = None
     sdp_path = os.path.join(tempfile.gettempdir(), "screenai_wifi.sdp")
     if os.path.exists(sdp_path):
-        try: os.remove(sdp_path)
-        except Exception: pass
+        try:
+            os.remove(sdp_path)
+        except Exception:
+            pass
 
     try:
         while True:
@@ -129,7 +156,7 @@ async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.Stream
                 for _ in range(40):
                     sps, pps = parse_sdp_sps_pps(sdp_path)
                     if sps and pps:
-                        cfg = json.dumps({"cmd": "CONFIG", "sps": sps, "pps": pps}) + "\n"
+                        cfg = json.dumps({"cmd": "CONFIG", "sps": sps, "pps": pps, "infer_fps": AI_INFER_FPS, "send_fps": AI_SEND_FPS}) + "\n"
                         writer.write(cfg.encode("utf-8"))
                         await writer.drain()
                         break
@@ -145,6 +172,7 @@ async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.Stream
             ffmpeg_proc.terminate()
             print("[Wi-Fi 推流已停止]")
         writer.close()
+
 
 def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPlugin]):
     while True:
@@ -165,8 +193,10 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
 
         sdp_path = os.path.join(tempfile.gettempdir(), "screenai_usb.sdp")
         if os.path.exists(sdp_path):
-            try: os.remove(sdp_path)
-            except Exception: pass
+            try:
+                os.remove(sdp_path)
+            except Exception:
+                pass
 
         ffmpeg_proc = start_ffmpeg_rtp("127.0.0.1", local_rtp_port, sdp_path)
         stop_event = threading.Event()
@@ -211,7 +241,7 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
         for _ in range(40):
             sps, pps = parse_sdp_sps_pps(sdp_path)
             if sps and pps:
-                cfg = json.dumps({"cmd": "CONFIG", "sps": sps, "pps": pps}).encode("utf-8")
+                cfg = json.dumps({"cmd": "CONFIG", "sps": sps, "pps": pps, "infer_fps": AI_INFER_FPS, "send_fps": AI_SEND_FPS}).encode("utf-8")
                 try:
                     send_frame(1, cfg)
                 except Exception:
@@ -219,7 +249,6 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
                 break
             time.sleep(0.05)
 
-        # 核心优化 3：极速直通，不再让数据包在内存里多逗留半毫秒
         try:
             while not stop_event.is_set():
                 readable, _, _ = select.select([udp_sock], [], [], 0.5)
@@ -249,6 +278,7 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
             print("[USB 推流已停止] 等待下一次连接...")
             time.sleep(1.0)
 
+
 async def main():
     plugins = load_plugins()
     loop = asyncio.get_running_loop()
@@ -262,13 +292,15 @@ async def main():
         print("请在终端运行：taskkill /F /IM python.exe 清理后台，然后再试！")
         return
 
-    print("=" * 52)
-    print("  ScreenAI PC 服务已启动（3A游戏专属抗卡顿版）！")
+    mode_name = "gdigrab 兼容模式" if USE_GDIGRAB else "ddagrab 零拷贝模式"
+    print("=" * 55)
+    print(f"  ScreenAI PC 服务已启动（{mode_name}）！")
     print(f"  [Wi-Fi 模式] 手机填 IP: {lan_ip} (或热点 192.168.137.1)")
     print("  [USB 模式]   插上数据线，手机点“开启USB”即可！")
-    print("=" * 52)
+    print("=" * 55)
     async with server:
         await server.serve_forever()
+
 
 if __name__ == "__main__":
     try:
