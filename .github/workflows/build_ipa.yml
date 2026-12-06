@@ -11,8 +11,32 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Tools and Ultralytics
+        run: |
+          brew install xcodegen
+          pip3 install ultralytics coremltools
+
+      - name: Export and Compile YOLO CoreML Model
+        run: |
+          if [ -f "models/custom.pt" ]; then
+            echo "检测到专属模型 models/custom.pt，优先打包它！"
+            MODEL_PATH="models/custom.pt"
+          else
+            echo "使用官方 yolo11n.pt 测试模型"
+            MODEL_PATH="yolo11n.pt"
+          fi
+          python3 -c "from ultralytics import YOLO; m=YOLO('${MODEL_PATH}'); m.export(format='coreml', imgsz=640, half=True, nms=True)"
+          rm -rf ios_app/Resources/Detector.mlmodelc
+          mkdir -p ios_app/Resources
+          MLPKG=$(ls -d *.mlpackage models/*.mlpackage 2>/dev/null | head -n 1)
+          xcrun coremlcompiler compile "$MLPKG" ios_app/Resources
+          COMPILED=$(ls -d ios_app/Resources/*.mlmodelc | head -n 1)
+          mv "$COMPILED" ios_app/Resources/Detector.mlmodelc
 
       - name: Generate Xcode Project and Build Unsigned IPA
         working-directory: ios_app
@@ -26,7 +50,7 @@ jobs:
             -archivePath build/App.xcarchive \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_IDENTITY=""
 
           mkdir -p build/Payload
           cp -r build/App.xcarchive/Products/Applications/*.app build/Payload/

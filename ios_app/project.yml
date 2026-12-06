@@ -9,6 +9,9 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Resources/Detector.mlmodelc
+        type: folder
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
