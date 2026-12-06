@@ -29,19 +29,19 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         view.delegate = self
         view.framebufferOnly = true
         view.colorPixelFormat = .bgra8Unorm
-        view.isPaused = true
+        // 关键改造：开启独立硬件 60Hz 刷新机制，彻底脱离主线程！
+        view.isPaused = false
         view.enableSetNeedsDisplay = false
+        view.preferredFramesPerSecond = 60
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         self.mtkView = view
     }
     
+    /// 解码器只负责存图，不碰任何主线程 UI，0 微秒耗时！
     func updateFrame(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
         currentBuffer = pixelBuffer
         lock.unlock()
-        DispatchQueue.main.async { [weak self] in
-            self?.mtkView?.draw()
-        }
     }
     
     private func buildPipeline() {
@@ -72,6 +72,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     
+    /// 由系统硬件渲染引擎自动调用，绝不阻塞 UI
     func draw(in view: MTKView) {
         lock.lock()
         let pb = currentBuffer
@@ -109,7 +110,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         cmdBuf.addCompletedHandler { _ in _ = metalTex }
         cmdBuf.present(drawable)
         cmdBuf.commit()
-        CVMetalTextureCacheFlush(cache, 0)
     }
 }
 

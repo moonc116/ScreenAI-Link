@@ -73,7 +73,7 @@ def parse_sdp_sps_pps(sdp_path: str):
 def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
     # 核心优化 2：专为 3A 游戏优化，增大流控水库，关闭自作聪明的 AQ 算法，永不因特效而顿挫
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "ffmpeg", "-hide_banner", "-stats",
         "-fflags", "nobuffer",
         "-flags", "low_delay",
         "-init_hw_device", "d3d11va",

@@ -15,9 +15,8 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     @Published var aiEnabled: Bool = true {
         didSet {
             yoloPlugin.isEnabled = aiEnabled
-            // 关键修复 1：关闭 YOLO 的瞬间立刻清空界面，并切断后续残留结果
             if !aiEnabled {
-                DispatchQueue.main.async { self.latestDetections = [] }
+                latestDetections = []
             }
         }
     }
@@ -30,6 +29,10 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     private let network = NetworkClient()
     private let decoder = HardwareDecoder()
     private var cancellables = Set<AnyCancellable>()
+    
+    // 限频计时器：AI 结果回传和画框最多每秒 20 次，绝不轰炸系统
+    private var lastRenderTime: CFAbsoluteTime = 0
+    private let minRenderInterval: CFAbsoluteTime = 0.05
     
     init() {
         hub.register(plugin: yoloPlugin)
@@ -52,40 +55,37 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
             let w = CGFloat(CVPixelBufferGetWidth(pb))
             let h = CGFloat(max(1, CVPixelBufferGetHeight(pb)))
             let aspect = w / h
-            if abs(self.videoAspect - aspect) > 0.01 {
+            if abs(self.videoAspect - aspect) > 0.02 {
                 DispatchQueue.main.async { self.videoAspect = aspect }
             }
+            // 纯显卡硬件消费，零主线程等待
             self.hub.onDecodedFrame(pixelBuffer: pb, frameIndex: idx) { buffer in
                 self.renderer.updateFrame(buffer)
             }
         }
         
-        // 关键修复 2：监听系统前台通知，回微信再切回来时 0.1 秒自动满血复活！
         NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
-            .sink { [weak self] _ in
-                self?.refreshStream()
-            }
+            .sink { [weak self] _ in self?.refreshStream() }
             .store(in: &cancellables)
     }
     
-    // 关键修复 1 的防线：若 AI 已关闭，坚决拦截并丢弃一切还在排队的旧结果
     func render(payload: VisionPayload) {
         guard self.aiEnabled else {
-            if !self.latestDetections.isEmpty {
-                self.latestDetections = []
-            }
+            if !self.latestDetections.isEmpty { self.latestDetections = [] }
             return
         }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastRenderTime >= minRenderInterval else { return }
+        lastRenderTime = now
+        
         self.latestDetections = payload.detections ?? []
     }
     
-    /// 一键刷新/切回前台自动恢复函数
     func refreshStream() {
         guard isConnected else { return }
         latestDetections = []
         decoder.reset()
         network.resetBuffers()
-        // 重新拉起推流同步
         if mode == .wifi {
             network.connectWiFi(pcIP: pcIP.trimmingCharacters(in: .whitespaces))
         }
@@ -213,7 +213,6 @@ struct ContentView: View {
                                 .cornerRadius(8)
                         }
                         
-                        // 关键功能 3：专属【刷新】按钮，遇到任何卡顿点一下秒恢复
                         if session.isConnected {
                             Button(action: session.refreshStream) {
                                 Image(systemName: "arrow.clockwise")
