@@ -6,19 +6,18 @@ import Vision
 final class YOLOPlugin: FrameAnalyzerPlugin {
     let pluginId = "yolo"
     var isEnabled: Bool = true
-    var confidenceThreshold: Float = 0.65 // 新锁定目标的高门槛
-    var trackThreshold: Float = 0.45      // 已锁定目标的防闪烁保持门槛
+    var confidenceThreshold: Float = 0.65 // 新目标高门槛
+    var trackThreshold: Float = 0.45      // 已锁目标的防闪烁保持门槛
     var maxDetections: Int = 5
     
     private let configLock = NSLock()
     private var lastInferTime: CFAbsoluteTime = 0
     private var minInferInterval: CFAbsoluteTime = 0.028
     
-    // 目标连续锁死状态记忆
     private var lockedCenter: (cx: Float, cy: Float)?
     private var missedFrames: Int = 0
-    private let maxMissedFrames: Int = 6  // 连续丢失超过 6 帧才正式解锁换人
-    private let matchRadius: Float = 0.22 // 帧间允许目标移动的最大归一化半径
+    private let maxMissedFrames: Int = 3  // 闪丢容忍降至 3 帧，换目标更灵敏
+    private let matchRadius: Float = 0.22
     
     private var vnModel: VNCoreMLModel?
     
@@ -57,7 +56,6 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
         configLock.unlock()
         
         let now = CFAbsoluteTimeGetCurrent()
-        // 如果暂停/重连超过 0.5 秒，自动清空旧的锁定记忆
         if now - lastInferTime > 0.5 {
             lockedCenter = nil
             missedFrames = 0
@@ -78,7 +76,6 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
         let imgH = Float(CVPixelBufferGetHeight(pixelBuffer))
         let observations = (request.results as? [VNRecognizedObjectObservation]) ?? []
         
-        // 先收集所有 >= trackThreshold(0.45) 的候选框
         struct Candidate {
             let item: DetectionItem
             let cx: Float
@@ -106,68 +103,73 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
             return Candidate(item: item, cx: cx, cy: cy)
         }
         
+        // 找出高分目标里离准星最近的挑战者
+        let highConfSorted = candidates
+            .filter { $0.item.confidence >= confidenceThreshold }
+            .sorted { $0.item.dist < $1.item.dist }
+        
         var finalItems: [DetectionItem] = []
         var isLocked = false
+        let switchMarginPx = max(16.0, imgW * 0.025) // 防抖缓冲距离（约 16~48 像素）
         
-        // 情况 A：当前已经锁定了某一个目标，优先在它上一帧位置附近找回它！
         if let prev = lockedCenter {
-            var bestIdx: Int?
-            var bestMoveDist: Float = matchRadius
+            // 在上一帧位置附近找回原目标 A
+            var matchedIdx: Int?
+            var bestMove: Float = matchRadius
             for (i, c) in candidates.enumerated() {
                 let ddx = c.cx - prev.cx
                 let ddy = c.cy - prev.cy
-                let moveDist = sqrt(ddx * ddx + ddy * ddy)
-                if moveDist <= bestMoveDist {
-                    bestMoveDist = moveDist
-                    bestIdx = i
+                let move = sqrt(ddx * ddx + ddy * ddy)
+                if move <= bestMove {
+                    bestMove = move
+                    matchedIdx = i
                 }
             }
             
-            if let matchIdx = bestIdx {
-                // 成功咬住同一个目标！更新记忆坐标，把它放在第 0 位
-                let matched = candidates[matchIdx]
-                lockedCenter = (matched.cx, matched.cy)
-                missedFrames = 0
-                isLocked = true
-                
-                var others: [DetectionItem] = []
-                for (i, c) in candidates.enumerated() where i != matchIdx {
-                    if c.item.confidence >= confidenceThreshold {
-                        others.append(c.item)
-                    }
-                }
-                others.sort { $0.dist < $1.dist }
-                finalItems = [matched.item] + Array(others.prefix(maxDetections - 1))
-            } else {
-                // 这一帧没找到它（可能被挡住或模糊了）
-                missedFrames += 1
-                if missedFrames <= maxMissedFrames {
-                    // 还在宽容记忆期内：绝不让旁边的绿框抢走黄色锁定！
-                    isLocked = false
-                    finalItems = candidates
-                        .filter { $0.item.confidence >= confidenceThreshold }
-                        .map { $0.item }
-                        .sorted { $0.dist < $1.dist }
-                        .prefix(maxDetections)
-                        .map { $0 }
+            if let idx = matchedIdx {
+                let matched = candidates[idx]
+                // 判断有没有另一个高分目标 B 比当前目标 A 明显更贴近准星（超过防抖门槛）
+                if let challenger = highConfSorted.first,
+                   (challenger.item.dist + switchMarginPx) < (matched.item.dist * 0.75) {
+                    // 准星已经明显移向新目标 B -> 丝滑切换锁定到 B！
+                    lockedCenter = (challenger.cx, challenger.cy)
+                    missedFrames = 0
+                    isLocked = true
+                    finalItems = Array(highConfSorted.prefix(maxDetections).map { $0.item })
                 } else {
-                    // 超过 6 帧彻底消失，正式解除锁定！
+                    // 没超过防抖门槛 -> 继续稳稳锁住原目标 A！
+                    lockedCenter = (matched.cx, matched.cy)
+                    missedFrames = 0
+                    isLocked = true
+                    var others: [DetectionItem] = []
+                    for (i, c) in candidates.enumerated() where i != idx {
+                        if c.item.confidence >= confidenceThreshold { others.append(c.item) }
+                    }
+                    others.sort { $0.dist < $1.dist }
+                    finalItems = [matched.item] + Array(others.prefix(maxDetections - 1))
+                }
+            } else {
+                // 目标 A 这一帧没检测到
+                missedFrames += 1
+                // 如果有新目标已经贴到准星中心附近，或者失踪超过 3 帧，直接解锁切换
+                let nearCenterChallenger = highConfSorted.first.map { $0.item.dist < imgW * 0.08 } ?? false
+                if missedFrames > maxMissedFrames || nearCenterChallenger {
                     lockedCenter = nil
                     missedFrames = 0
+                } else {
+                    isLocked = false
+                    finalItems = Array(highConfSorted.prefix(maxDetections).map { $0.item })
                 }
             }
         }
         
-        // 情况 B：当前处于未锁定状态，从高分框里选离屏幕中心最近的那个锁定！
+        // 未锁定状态：直接选离准星最近的那个
         if lockedCenter == nil && !isLocked {
-            let highConf = candidates
-                .filter { $0.item.confidence >= confidenceThreshold }
-                .sorted { $0.item.dist < $1.item.dist }
-            if let first = highConf.first {
+            if let first = highConfSorted.first {
                 lockedCenter = (first.cx, first.cy)
                 missedFrames = 0
                 isLocked = true
-                finalItems = Array(highConf.prefix(maxDetections).map { $0.item })
+                finalItems = Array(highConfSorted.prefix(maxDetections).map { $0.item })
             }
         }
         

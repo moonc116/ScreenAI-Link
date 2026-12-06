@@ -54,7 +54,7 @@ class MouseFollowPlugin(PCActionPlugin):
 
     def __init__(self):
         # -------- 1600 DPI 推荐初始参数区 --------
-        self.sensitivity = 0.7    # 基础跟随倍率（觉得慢就调大如 0.8~1.2，晃过头就调小如 0.3~0.4）
+        self.sensitivity = 1.0    # 基础跟随倍率（觉得慢就调大如 0.8~1.2，晃过头就调小如 0.3~0.4）
         self.deadzone = 4.0        # 死区(像素)：小于此距离不动，消除微小抖动
         self.slow_zone = 28.0      # 减速区(像素)：进入此范围内自动柔和降速
         self.smooth_rate = 38.0    # 平滑响应速度（越大越跟手，越小越顺滑柔缓，建议 25~50）
