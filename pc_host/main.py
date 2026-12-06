@@ -14,12 +14,20 @@ import threading
 import time
 
 # ==========================================================
-# 抓屏模式开关：
-# True  = gdigrab（适合 1080p，完全不和 3A 游戏抢显卡通道）
-# False = ddagrab（显卡零拷贝抓屏，适合桌面或非 UE5 游戏）
-USE_GDIGRAB = True
-AI_INFER_FPS = 60   # 手机 YOLO 推理帧率（可改 30 或 60）
-AI_SEND_FPS =  60   # 手机回传给电脑的频率（可改 30 或 60）
+# 【核心调优开关区】改完保存重启 main.py 立即生效，无需重装手机 App
+# ==========================================================
+USE_GDIGRAB = True       # True=gdigrab(不和3A游戏抢显卡通道); False=ddagrab
+
+SCREEN_W = 1920          # 你电脑显示器的真实宽度
+SCREEN_H = 1080          # 你电脑显示器的真实高度
+
+# 只抓屏幕中心区域 (设为 0, 0 则恢复抓全屏)
+# 推荐: 640x640 (1:1喂给YOLO最快最准) 或 960x540 (视野更宽)
+CAPTURE_W = 640
+CAPTURE_H = 640
+
+AI_INFER_FPS = 60        # 手机 YOLO 推理帧率 (建议 30 或 60)
+AI_SEND_FPS = 60         # 手机回传给电脑的频率 (建议 30 或 60)
 # ==========================================================
 
 try:
@@ -86,22 +94,35 @@ def parse_sdp_sps_pps(sdp_path: str):
 
 
 def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
+    is_roi = CAPTURE_W > 0 and CAPTURE_H > 0
+    ox = (SCREEN_W - CAPTURE_W) // 2
+    oy = (SCREEN_H - CAPTURE_H) // 2
+
     if USE_GDIGRAB:
+        roi_args = ["-offset_x", str(ox), "-offset_y", str(oy), "-video_size", f"{CAPTURE_W}x{CAPTURE_H}"] if is_roi else []
         input_args = [
             "-fflags", "nobuffer",
             "-f", "gdigrab",
             "-framerate", "60",
             "-draw_mouse", "1",
+            *roi_args,
             "-i", "desktop",
             "-pix_fmt", "yuv420p",
         ]
     else:
+        dda_opts = "framerate=60:draw_mouse=1"
+        if is_roi:
+            dda_opts += f":video_size={CAPTURE_W}x{CAPTURE_H}:offset_x={ox}:offset_y={oy}"
         input_args = [
             "-fflags", "nobuffer",
             "-init_hw_device", "d3d11va",
             "-f", "lavfi",
-            "-i", "ddagrab=framerate=60:draw_mouse=1",
+            "-i", f"ddagrab={dda_opts}",
         ]
+
+    # 局部区域只需 4M 码率即可极度清晰，突发数据包更小更快
+    bitrate = "4M" if is_roi else "8M"
+    maxrate = "6M" if is_roi else "10M"
 
     cmd = [
         "ffmpeg", "-hide_banner", "-stats", "-loglevel", "warning",
@@ -111,9 +132,9 @@ def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
         "-tune", "ull",
         "-zerolatency", "1",
         "-rc", "cbr",
-        "-b:v", "8M",
-        "-maxrate", "10M",
-        "-bufsize", "4M",
+        "-b:v", bitrate,
+        "-maxrate", maxrate,
+        "-bufsize", "2M" if is_roi else "4M",
         "-spatial-aq", "0",
         "-temporal-aq", "0",
         "-bf", "0",
@@ -156,7 +177,13 @@ async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.Stream
                 for _ in range(40):
                     sps, pps = parse_sdp_sps_pps(sdp_path)
                     if sps and pps:
-                        cfg = json.dumps({"cmd": "CONFIG", "sps": sps, "pps": pps, "infer_fps": AI_INFER_FPS, "send_fps": AI_SEND_FPS}) + "\n"
+                        cfg = json.dumps({
+                            "cmd": "CONFIG",
+                            "sps": sps,
+                            "pps": pps,
+                            "infer_fps": AI_INFER_FPS,
+                            "send_fps": AI_SEND_FPS,
+                        }) + "\n"
                         writer.write(cfg.encode("utf-8"))
                         await writer.drain()
                         break
@@ -241,7 +268,13 @@ def usb_watcher_thread(loop: asyncio.AbstractEventLoop, plugins: list[PCActionPl
         for _ in range(40):
             sps, pps = parse_sdp_sps_pps(sdp_path)
             if sps and pps:
-                cfg = json.dumps({"cmd": "CONFIG", "sps": sps, "pps": pps, "infer_fps": AI_INFER_FPS, "send_fps": AI_SEND_FPS}).encode("utf-8")
+                cfg = json.dumps({
+                    "cmd": "CONFIG",
+                    "sps": sps,
+                    "pps": pps,
+                    "infer_fps": AI_INFER_FPS,
+                    "send_fps": AI_SEND_FPS,
+                }).encode("utf-8")
                 try:
                     send_frame(1, cfg)
                 except Exception:
@@ -292,12 +325,13 @@ async def main():
         print("请在终端运行：taskkill /F /IM python.exe 清理后台，然后再试！")
         return
 
-    mode_name = "gdigrab 兼容模式" if USE_GDIGRAB else "ddagrab 零拷贝模式"
-    print("=" * 55)
-    print(f"  ScreenAI PC 服务已启动（{mode_name}）！")
+    mode_name = "gdigrab" if USE_GDIGRAB else "ddagrab"
+    roi_text = f"中心 {CAPTURE_W}x{CAPTURE_H}" if (CAPTURE_W > 0 and CAPTURE_H > 0) else "全屏 1920x1080"
+    print("=" * 58)
+    print(f"  ScreenAI PC 服务已启动 [{mode_name} | {roi_text} | AI:{AI_SEND_FPS}Hz]")
     print(f"  [Wi-Fi 模式] 手机填 IP: {lan_ip} (或热点 192.168.137.1)")
     print("  [USB 模式]   插上数据线，手机点“开启USB”即可！")
-    print("=" * 55)
+    print("=" * 58)
     async with server:
         await server.serve_forever()
 

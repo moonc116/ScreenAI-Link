@@ -14,6 +14,7 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     @Published var isConnected: Bool = false
     @Published var aiEnabled: Bool = true
     @Published var latestDetections: [DetectionItem] = []
+    @Published var hasLockedPrimary: Bool = false
     @Published var videoAspect: CGFloat = 16.0 / 9.0
     
     let renderer = MetalVideoRenderer()
@@ -24,9 +25,9 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
     private var cancellables = Set<AnyCancellable>()
     
     private var lastRenderTime: CFAbsoluteTime = 0
-    private var minRenderInterval: CFAbsoluteTime = 0.030 // 手机画框同步 30 FPS
+    private var minRenderInterval: CFAbsoluteTime = 0.030
     private var lastSendTime: CFAbsoluteTime = 0
-    private var minSendInterval: CFAbsoluteTime = 0.028   // 默认回传电脑 30 次/秒（可由电脑远程修改）
+    private var minSendInterval: CFAbsoluteTime = 0.028
     
     init() {
         hub.register(plugin: yoloPlugin)
@@ -34,6 +35,8 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         
         hub.onSendResultToPC = { [weak self] payload in
             guard let self = self, self.aiEnabled else { return }
+            // 仅在真正锁定目标时回传，防止闪烁瞬间误传绿框坐标
+            guard payload.customData?["locked"] == "1" else { return }
             let now = CFAbsoluteTimeGetCurrent()
             if self.minSendInterval > 0 && (now - self.lastSendTime) < self.minSendInterval { return }
             if let dets = payload.detections, !dets.isEmpty {
@@ -75,25 +78,33 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         self.aiEnabled = enabled
         self.hub.isAIEnabled = enabled
         self.yoloPlugin.isEnabled = enabled
+        self.yoloPlugin.resetLock()
         if !enabled {
             self.latestDetections = []
+            self.hasLockedPrimary = false
         }
     }
     
     func render(payload: VisionPayload) {
         guard self.aiEnabled else {
-            if !self.latestDetections.isEmpty { self.latestDetections = [] }
+            if !self.latestDetections.isEmpty {
+                self.latestDetections = []
+                self.hasLockedPrimary = false
+            }
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
         if minRenderInterval > 0 && (now - lastRenderTime) < minRenderInterval { return }
         lastRenderTime = now
+        self.hasLockedPrimary = (payload.customData?["locked"] == "1")
         self.latestDetections = payload.detections ?? []
     }
     
     func refreshStream() {
         guard isConnected else { return }
         latestDetections = []
+        hasLockedPrimary = false
+        yoloPlugin.resetLock()
         decoder.reset()
         network.resetBuffers()
         if mode == .wifi {
@@ -105,11 +116,15 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
         if isConnected {
             network.disconnect()
             decoder.reset()
+            yoloPlugin.resetLock()
             isConnected = false
             latestDetections = []
+            hasLockedPrimary = false
         } else {
             isConnected = true
             latestDetections = []
+            hasLockedPrimary = false
+            yoloPlugin.resetLock()
             if mode == .usb {
                 network.startUSBListening()
             } else {
@@ -122,6 +137,7 @@ final class StreamSessionModel: ObservableObject, OverlayRenderer {
 
 struct DetectionOverlayView: View {
     let detections: [DetectionItem]
+    let hasLockedPrimary: Bool
     let videoAspect: CGFloat
     
     var body: some View {
@@ -136,14 +152,13 @@ struct DetectionOverlayView: View {
             let originY = (viewH - drawH) / 2.0
             
             ZStack(alignment: .topLeading) {
-                // 屏幕中心原点小准心 (0, 0)
                 Image(systemName: "plus")
                     .font(.system(size: 12, weight: .light))
                     .foregroundColor(.white.opacity(0.6))
                     .position(x: originX + drawW * 0.5, y: originY + drawH * 0.5)
                 
                 ForEach(Array(detections.enumerated()), id: \.offset) { idx, det in
-                    let isPrimary = (idx == 0) // 离屏幕中心最近的首选目标
+                    let isPrimary = hasLockedPrimary && (idx == 0)
                     let boxColor: Color = isPrimary ? .yellow : .green
                     let rx = originX + CGFloat(det.rect[0]) * drawW
                     let ry = originY + CGFloat(det.rect[1]) * drawH
@@ -197,8 +212,12 @@ struct ContentView: View {
                 }
             
             if session.aiEnabled && session.isConnected {
-                DetectionOverlayView(detections: session.latestDetections, videoAspect: session.videoAspect)
-                    .ignoresSafeArea()
+                DetectionOverlayView(
+                    detections: session.latestDetections,
+                    hasLockedPrimary: session.hasLockedPrimary,
+                    videoAspect: session.videoAspect
+                )
+                .ignoresSafeArea()
             }
             
             if !hideControls {
