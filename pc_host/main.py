@@ -14,24 +14,56 @@ import threading
 import time
 
 # ==========================================================
-# 【核心调优开关区】改完保存重启 main.py 立即生效，无需重装手机 App
+# 【核心调优开关区】
 # ==========================================================
-USE_GDIGRAB = True       # True=gdigrab(不和3A游戏抢显卡通道); False=ddagrab
+AUTO_ADMIN = True        # True=启动时自动申请管理员权限
+SHOW_FFMPEG_STATS = False # False=安静模式(更省性能); True=打印fps/dup/drop心电图
 
-SCREEN_W = 1920          # 你电脑显示器的真实宽度
-SCREEN_H = 1080          # 你电脑显示器的真实高度
+USE_GDIGRAB = True       # True=gdigrab; False=ddagrab(显卡零拷贝)
+
+SCREEN_W = 1920          # 显示器真实宽度
+SCREEN_H = 1080          # 显示器真实高度
 
 # 只抓屏幕中心区域 (设为 0, 0 则恢复抓全屏)
-# 推荐: 640x640 (1:1喂给YOLO最快最准) 或 960x540 (视野更宽)
-CAPTURE_W = 320
-CAPTURE_H = 320
+CAPTURE_W = 640
+CAPTURE_H = 640
 
 AI_INFER_FPS = 60        # 手机 YOLO 推理帧率 (建议 30 或 60)
 AI_SEND_FPS = 60         # 手机回传给电脑的频率 (建议 30 或 60)
 # ==========================================================
 
+NORMAL_PRIORITY = 0x00000020
+ABOVE_NORMAL_PRIORITY = 0x00008000
+
+
+def ensure_admin():
+    if not AUTO_ADMIN:
+        return
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return
+    except Exception:
+        return
+
+    script = os.path.abspath(__file__)
+    params = " ".join([f'"{script}"'] + [f'"{a}"' for a in sys.argv[1:]])
+    # 弹出 UAC 请求以管理员身份重启本脚本
+    ret = ctypes.windll.shell32.ShellExecuteW(
+        None, "runas", sys.executable, params, os.path.dirname(script), 1
+    )
+    if ret > 32:
+        sys.exit(0)
+    else:
+        print("[提示] 未授予管理员权限，将继续以普通权限运行。")
+
+
+ensure_admin()
+
+# Python 自身只做轻量网络转发(<1% CPU)，设略高于普通即可保稳又不抢游戏 CPU
 try:
-    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000080)
+    ctypes.windll.kernel32.SetPriorityClass(
+        ctypes.windll.kernel32.GetCurrentProcess(), ABOVE_NORMAL_PRIORITY
+    )
 except Exception:
     pass
 
@@ -42,6 +74,7 @@ try:
 except ImportError as e:
     print(f"[严重错误] 找不到 core 模块文件: {e}")
     print("请确认 core/plugin_base.py 和 core/usbmux.py 都在对应文件夹里！")
+    input("按回车键退出...")
     sys.exit(1)
 
 WIFI_CONTROL_PORT = 9001
@@ -120,12 +153,14 @@ def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
             "-i", f"ddagrab={dda_opts}",
         ]
 
-    # 局部区域只需 4M 码率即可极度清晰，突发数据包更小更快
     bitrate = "4M" if is_roi else "8M"
     maxrate = "6M" if is_roi else "10M"
+    log_args = ["-stats", "-loglevel", "warning"] if SHOW_FFMPEG_STATS else ["-loglevel", "error"]
 
     cmd = [
-        "ffmpeg", "-hide_banner", "-stats", "-loglevel", "warning",
+        "ffmpeg", "-hide_banner", *log_args,
+        "-filter_threads", "2",  # 限制最多用 2 个线程，绝不和前台游戏抢满核 CPU
+        "-threads", "2",
         *input_args,
         "-c:v", "h264_nvenc",
         "-preset", "p1",
@@ -146,7 +181,8 @@ def start_ffmpeg_rtp(target_ip: str, rtp_port: int, sdp_path: str):
         "-f", "rtp", "-sdp_file", sdp_path,
         f"rtp://{target_ip}:{rtp_port}?pkt_size=1316",
     ]
-    return subprocess.Popen(cmd, creationflags=subprocess.HIGH_PRIORITY_CLASS)
+    # 关键：保持普通优先级，让前台游戏始终享受 Windows 最高调度优待
+    return subprocess.Popen(cmd, creationflags=NORMAL_PRIORITY)
 
 
 async def handle_wifi_phone(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, plugins: list[PCActionPlugin]):
@@ -323,15 +359,23 @@ async def main():
     except OSError as e:
         print(f"\n[启动失败] 端口 {WIFI_CONTROL_PORT} 被占用了: {e}")
         print("请在终端运行：taskkill /F /IM python.exe 清理后台，然后再试！")
+        input("按回车键退出...")
         return
 
+    is_admin = False
+    try:
+        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        pass
+
+    admin_tag = "管理员权限" if is_admin else "普通权限"
     mode_name = "gdigrab" if USE_GDIGRAB else "ddagrab"
     roi_text = f"中心 {CAPTURE_W}x{CAPTURE_H}" if (CAPTURE_W > 0 and CAPTURE_H > 0) else "全屏 1920x1080"
-    print("=" * 58)
-    print(f"  ScreenAI PC 服务已启动 [{mode_name} | {roi_text} | AI:{AI_SEND_FPS}Hz]")
+    print("=" * 60)
+    print(f"  ScreenAI PC 服务已启动 [{admin_tag} | {mode_name} | {roi_text}]")
     print(f"  [Wi-Fi 模式] 手机填 IP: {lan_ip} (或热点 192.168.137.1)")
     print("  [USB 模式]   插上数据线，手机点“开启USB”即可！")
-    print("=" * 58)
+    print("=" * 60)
     async with server:
         await server.serve_forever()
 
@@ -341,3 +385,6 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\n已退出。")
+    except Exception as e:
+        print(f"\n[运行异常] {e}")
+        input("按回车键退出...")
