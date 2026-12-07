@@ -6,8 +6,13 @@ import Vision
 final class YOLOPlugin: FrameAnalyzerPlugin {
     let pluginId = "yolo"
     var isEnabled: Bool = true
-    var confidenceThreshold: Float = 0.65 // 新目标高门槛
-    var trackThreshold: Float = 0.45      // 已锁目标的防闪烁保持门槛
+    
+    // 【关键过滤网】只保留 "person"（人形），彻底屏蔽另外 79 种无关杂物！
+    // 以后如果换回自己的单类别 custom.pt，把它改成 [] 空数组即可
+    var allowedLabels: Set<String> = ["person"]
+    
+    var confidenceThreshold: Float = 0.50 // 过滤杂物后，0.50 更容易认出有掩体遮挡的角色
+    var trackThreshold: Float = 0.35      // 已锁目标的防闪烁保持门槛
     var maxDetections: Int = 5
     
     private let configLock = NSLock()
@@ -16,7 +21,7 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
     
     private var lockedCenter: (cx: Float, cy: Float)?
     private var missedFrames: Int = 0
-    private let maxMissedFrames: Int = 3  // 闪丢容忍降至 3 帧，换目标更灵敏
+    private let maxMissedFrames: Int = 3
     private let matchRadius: Float = 0.22
     
     private var vnModel: VNCoreMLModel?
@@ -83,7 +88,13 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
         }
         
         let candidates: [Candidate] = observations.compactMap { obs in
-            guard let topLabel = obs.labels.first, topLabel.confidence >= trackThreshold else { return nil }
+            guard let topLabel = obs.labels.first else { return nil }
+            // 只放行 allowedLabels 里的类别（当前只放行 "person"）
+            if !allowedLabels.isEmpty && !allowedLabels.contains(topLabel.identifier) {
+                return nil
+            }
+            guard topLabel.confidence >= trackThreshold else { return nil }
+            
             let b = obs.boundingBox
             let x = Float(b.origin.x)
             let y = Float(1.0 - b.origin.y - b.size.height)
@@ -103,17 +114,15 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
             return Candidate(item: item, cx: cx, cy: cy)
         }
         
-        // 找出高分目标里离准星最近的挑战者
         let highConfSorted = candidates
             .filter { $0.item.confidence >= confidenceThreshold }
             .sorted { $0.item.dist < $1.item.dist }
         
         var finalItems: [DetectionItem] = []
         var isLocked = false
-        let switchMarginPx = max(16.0, imgW * 0.025) // 防抖缓冲距离（约 16~48 像素）
+        let switchMarginPx = max(16.0, imgW * 0.025)
         
         if let prev = lockedCenter {
-            // 在上一帧位置附近找回原目标 A
             var matchedIdx: Int?
             var bestMove: Float = matchRadius
             for (i, c) in candidates.enumerated() {
@@ -128,16 +137,13 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
             
             if let idx = matchedIdx {
                 let matched = candidates[idx]
-                // 判断有没有另一个高分目标 B 比当前目标 A 明显更贴近准星（超过防抖门槛）
                 if let challenger = highConfSorted.first,
                    (challenger.item.dist + switchMarginPx) < (matched.item.dist * 0.75) {
-                    // 准星已经明显移向新目标 B -> 丝滑切换锁定到 B！
                     lockedCenter = (challenger.cx, challenger.cy)
                     missedFrames = 0
                     isLocked = true
                     finalItems = Array(highConfSorted.prefix(maxDetections).map { $0.item })
                 } else {
-                    // 没超过防抖门槛 -> 继续稳稳锁住原目标 A！
                     lockedCenter = (matched.cx, matched.cy)
                     missedFrames = 0
                     isLocked = true
@@ -149,9 +155,7 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
                     finalItems = [matched.item] + Array(others.prefix(maxDetections - 1))
                 }
             } else {
-                // 目标 A 这一帧没检测到
                 missedFrames += 1
-                // 如果有新目标已经贴到准星中心附近，或者失踪超过 3 帧，直接解锁切换
                 let nearCenterChallenger = highConfSorted.first.map { $0.item.dist < imgW * 0.08 } ?? false
                 if missedFrames > maxMissedFrames || nearCenterChallenger {
                     lockedCenter = nil
@@ -163,7 +167,6 @@ final class YOLOPlugin: FrameAnalyzerPlugin {
             }
         }
         
-        // 未锁定状态：直接选离准星最近的那个
         if lockedCenter == nil && !isLocked {
             if let first = highConfSorted.first {
                 lockedCenter = (first.cx, first.cy)
